@@ -10,11 +10,13 @@ mod island_ui;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
+mod start_menu;
+#[cfg(windows)]
 mod tray;
 
 #[cfg(not(windows))]
 fn main() {
-    println!("AeroIsland is a native Windows 11 application.");
+    println!("AeroIsland is a native Windows 11 Daily Taskbar & Dynamic Island.");
     println!("Cross-compile for Windows 11 x64 with:");
     println!("  cargo build --release --target x86_64-pc-windows-gnu");
 }
@@ -28,7 +30,9 @@ fn main() -> windows::core::Result<()> {
 mod win_app {
     use crate::anim::{IslandAnimator, IslandMode, IslandTab};
     use crate::config::{AppConfig, DockPosition, IslandPosition, ACCENT_PRESETS};
-    use crate::dock::{render_dock, set_windows_taskbar_visible, DockState};
+    use crate::dock::{
+        launch_command, render_dock, set_windows_taskbar_visible, taskbar_capsule_len, DockState,
+    };
     use crate::island_ui::{render_island, ISLAND_SURFACE_H, ISLAND_SURFACE_W};
     use crate::modules::clipboard::{
         read_system_clipboard, write_system_clipboard, ClipboardHistory,
@@ -36,7 +40,12 @@ mod win_app {
     use crate::modules::media::{spawn_media_watcher, MediaCommand, MediaState};
     use crate::modules::reminders::ReminderStore;
     use crate::modules::shelf::{open_path, FileShelf};
+    use crate::modules::taskbar::{
+        enumerate_open_windows, load_start_apps, query_power_status, run_power_action,
+        show_desktop, toggle_or_focus_window, toggle_volume_mute, PowerAction,
+    };
     use crate::render::{D2DContext, HitAction, HitRect, LayeredSurface};
+    use crate::start_menu::{render_start_menu, StartMenuState, START_SURFACE_H, START_SURFACE_W};
     use crate::tray::{
         add_tray_icon, is_fullscreen_active, remove_tray_icon, show_tray_menu, CMD_QUIT,
         CMD_TOGGLE_DOCK, CMD_TOGGLE_ISLAND, CMD_TOGGLE_STEALTH, CMD_TOGGLE_TASKBAR, WM_TRAY_ICON,
@@ -46,7 +55,7 @@ mod win_app {
     use std::path::PathBuf;
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -55,7 +64,7 @@ mod win_app {
     use windows::Win32::System::DataExchange::AddClipboardFormatListener;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -70,8 +79,9 @@ mod win_app {
     const TIMER_FRAME: usize = 1;
     const HOTKEY_ISLAND: i32 = 1;
     const HOTKEY_DOCK: i32 = 2;
+    const HOTKEY_START: i32 = 3;
 
-    const DOCK_LONG: i32 = 520;
+    const DOCK_LONG: i32 = 980;
     const DOCK_SHORT: i32 = 140;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -79,9 +89,11 @@ mod win_app {
         ctx: D2DContext,
         island_hwnd: HWND,
         dock_hwnd: HWND,
+        start_hwnd: HWND,
         island_surface: LayeredSurface,
         dock_surface_h: LayeredSurface,
         dock_surface_v: LayeredSurface,
+        start_surface: LayeredSurface,
         screen_w: i32,
         screen_h: i32,
         cfg: AppConfig,
@@ -89,6 +101,7 @@ mod win_app {
         active_tab: IslandTab,
         settings_page: usize,
         dock: DockState,
+        start_menu: StartMenuState,
         media: Arc<Mutex<MediaState>>,
         media_tx: Sender<MediaCommand>,
         clips: ClipboardHistory,
@@ -96,7 +109,9 @@ mod win_app {
         reminders: ReminderStore,
         island_hits: Vec<HitRect>,
         dock_hits: Vec<HitRect>,
+        start_hits: Vec<HitRect>,
         last_tick: Instant,
+        last_win_poll: Instant,
         fast_timer: bool,
         pinned_open: bool,
         fullscreen_hidden: bool,
@@ -138,18 +153,26 @@ mod win_app {
                 ..Default::default()
             });
 
+            let start_class = w!("AeroIslandStartClass");
+            RegisterClassW(&WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(start_wndproc),
+                hInstance: hinst.into(),
+                hCursor: cursor,
+                lpszClassName: start_class,
+                ..Default::default()
+            });
+
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
-
             let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
-            let island_x = (screen_w - ISLAND_SURFACE_W) / 2;
             let island_hwnd = CreateWindowExW(
                 ex_style,
                 island_class,
                 w!("AeroIsland"),
                 WS_POPUP,
-                island_x,
+                (screen_w - ISLAND_SURFACE_W) / 2,
                 0,
                 ISLAND_SURFACE_W,
                 ISLAND_SURFACE_H,
@@ -159,17 +182,30 @@ mod win_app {
                 None,
             )?;
 
-            let dock_x = (screen_w - DOCK_LONG) / 2;
-            let dock_y = screen_h - DOCK_SHORT;
             let dock_hwnd = CreateWindowExW(
                 ex_style,
                 dock_class,
-                w!("AeroIsland Dock"),
+                w!("AeroIsland Taskbar"),
                 WS_POPUP,
-                dock_x,
-                dock_y,
+                (screen_w - DOCK_LONG) / 2,
+                screen_h - DOCK_SHORT,
                 DOCK_LONG,
                 DOCK_SHORT,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+
+            let start_hwnd = CreateWindowExW(
+                ex_style,
+                start_class,
+                w!("AeroIsland Start"),
+                WS_POPUP,
+                (screen_w - START_SURFACE_W) / 2,
+                screen_h - DOCK_SHORT - START_SURFACE_H,
+                START_SURFACE_W,
+                START_SURFACE_H,
                 None,
                 None,
                 hinst,
@@ -180,6 +216,7 @@ mod win_app {
             let island_surface = LayeredSurface::new(&ctx, ISLAND_SURFACE_W, ISLAND_SURFACE_H)?;
             let dock_surface_h = LayeredSurface::new(&ctx, DOCK_LONG, DOCK_SHORT)?;
             let dock_surface_v = LayeredSurface::new(&ctx, DOCK_SHORT, DOCK_LONG)?;
+            let start_surface = LayeredSurface::new(&ctx, START_SURFACE_W, START_SURFACE_H)?;
 
             let cfg = AppConfig::load();
             let mut anim = IslandAnimator::new();
@@ -188,7 +225,7 @@ mod win_app {
             if cfg.oled_stealth_mode {
                 anim.set_mode(IslandMode::Stealth);
             }
-            anim.show_toast("AeroIsland Ready • Hover or press Alt+Space", 3.0);
+            anim.show_toast("AeroIsland Daily Taskbar Active • Ctrl+Shift+Space for Start", 3.2);
 
             let media = Arc::new(Mutex::new(MediaState::default()));
             let (media_tx, media_rx) = std::sync::mpsc::channel();
@@ -200,6 +237,7 @@ mod win_app {
             add_tray_icon(island_hwnd);
             let _ = RegisterHotKey(island_hwnd, HOTKEY_ISLAND, MOD_ALT, 0x20); // Alt+Space
             let _ = RegisterHotKey(island_hwnd, HOTKEY_DOCK, MOD_CONTROL | MOD_ALT, 0x44); // Ctrl+Alt+D
+            let _ = RegisterHotKey(island_hwnd, HOTKEY_START, MOD_CONTROL | MOD_SHIFT, 0x20); // Ctrl+Shift+Space
 
             if cfg.dock_enabled {
                 let _ = ShowWindow(dock_hwnd, SW_SHOWNOACTIVATE);
@@ -212,9 +250,11 @@ mod win_app {
                 ctx,
                 island_hwnd,
                 dock_hwnd,
+                start_hwnd,
                 island_surface,
                 dock_surface_h,
                 dock_surface_v,
+                start_surface,
                 screen_w,
                 screen_h,
                 cfg,
@@ -222,6 +262,7 @@ mod win_app {
                 active_tab: IslandTab::Music,
                 settings_page: 0,
                 dock: DockState::new(),
+                start_menu: StartMenuState::new(load_start_apps()),
                 media,
                 media_tx,
                 clips: ClipboardHistory::load(),
@@ -229,7 +270,9 @@ mod win_app {
                 reminders: ReminderStore::load(),
                 island_hits: Vec::new(),
                 dock_hits: Vec::new(),
+                start_hits: Vec::new(),
                 last_tick: Instant::now(),
+                last_win_poll: Instant::now() - Duration::from_secs(2),
                 fast_timer: true,
                 pinned_open: false,
                 fullscreen_hidden: false,
@@ -238,7 +281,7 @@ mod win_app {
             APP.with(|cell| *cell.borrow_mut() = Some(state));
 
             let _ = ShowWindow(island_hwnd, SW_SHOWNOACTIVATE);
-            SetTimer(island_hwnd, TIMER_FRAME, 8, None); // 120Hz adaptive pacing
+            SetTimer(island_hwnd, TIMER_FRAME, 8, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -246,9 +289,10 @@ mod win_app {
                 DispatchMessageW(&msg);
             }
 
-            // Guaranteed cleanup
+            // Guaranteed cleanup: always restore Windows taskbar
             let _ = UnregisterHotKey(island_hwnd, HOTKEY_ISLAND);
             let _ = UnregisterHotKey(island_hwnd, HOTKEY_DOCK);
+            let _ = UnregisterHotKey(island_hwnd, HOTKEY_START);
             remove_tray_icon(island_hwnd);
             set_windows_taskbar_visible(true);
             Ok(())
@@ -297,6 +341,23 @@ mod win_app {
         let dt = now.duration_since(app.last_tick).as_secs_f32().clamp(0.001, 0.05);
         app.last_tick = now;
 
+        // Poll live open windows + battery status every 500ms
+        if now.duration_since(app.last_win_poll) >= Duration::from_millis(500) {
+            app.last_win_poll = now;
+            let exclude = [
+                app.island_hwnd.0 as isize,
+                app.dock_hwnd.0 as isize,
+                app.start_hwnd.0 as isize,
+            ];
+            let wins = enumerate_open_windows(&exclude);
+            app.dock.sync_open_windows(wins);
+            app.dock.power = query_power_status();
+            // Keep Windows taskbar hidden while replace_taskbar is active (guards against Explorer restart)
+            if app.cfg.dock_enabled && app.cfg.replace_taskbar {
+                set_windows_taskbar_visible(false);
+            }
+        }
+
         // Check fullscreen auto-hide
         if app.cfg.hide_in_fullscreen {
             let fs = is_fullscreen_active();
@@ -307,6 +368,12 @@ mod win_app {
                         app.island_hwnd,
                         if fs { SW_HIDE } else { SW_SHOWNOACTIVATE },
                     );
+                    if app.cfg.dock_enabled {
+                        let _ = ShowWindow(
+                            app.dock_hwnd,
+                            if fs { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                        );
+                    }
                 }
             }
         }
@@ -325,7 +392,7 @@ mod win_app {
         let mon_w = mon.right - mon.left;
         let mon_h = mon.bottom - mon.top;
 
-        // Compute Island origin based on selected placement (TopLeft / TopCenter / TopRight)
+        // 1. Dynamic Island
         let island_origin_x = match app.cfg.island_position {
             IslandPosition::TopLeft => mon.left + 8,
             IslandPosition::TopCenter => mon.left + (mon_w - ISLAND_SURFACE_W) / 2,
@@ -335,7 +402,6 @@ mod win_app {
 
         let local_ix = (pt.x - island_origin_x) as f32;
         let local_iy = (pt.y - island_origin_y) as f32;
-
         let pill_x = (ISLAND_SURFACE_W as f32 - app.anim.width.value) * 0.5;
         let pill_y = app.anim.y_offset.value;
         let island_hovered = local_ix >= pill_x - 14.0
@@ -356,7 +422,6 @@ mod win_app {
         let media_snapshot = app.media.lock().map(|m| m.clone()).unwrap_or_default();
         let mut needs_fast = app.anim.update(dt, media_snapshot.is_playing, island_hovered);
 
-        // Render Dynamic Island
         if !app.fullscreen_hidden {
             if let Ok(rt) = app.island_surface.begin() {
                 render_island(
@@ -377,8 +442,8 @@ mod win_app {
             }
         }
 
-        // Update & Render Glass Dock (Bottom, Left, or Right)
-        if app.cfg.dock_enabled {
+        // 2. Daily Glass Taskbar
+        if app.cfg.dock_enabled && !app.fullscreen_hidden {
             let pos = app.cfg.dock_position;
             let (surf, dock_origin_x, dock_origin_y) = match pos {
                 DockPosition::Bottom => (
@@ -411,21 +476,20 @@ mod win_app {
                 None
             };
 
-            let slot_stride = 56.0f32;
-            let capsule_len = app.dock.apps.len() as f32 * slot_stride + 36.0;
-            let surface_axis_len = if pos.is_vertical() {
-                surf.height as f32
-            } else {
-                surf.width as f32
-            };
-            let start_axis = (surface_axis_len - capsule_len) * 0.5 + 18.0;
-            needs_fast |= app.dock.update(dt, start_axis, slot_stride);
+            let is_vert = pos.is_vertical();
+            let capsule_len = taskbar_capsule_len(&app.dock, is_vert)
+                .min(if is_vert { surf.height as f32 - 12.0 } else { surf.width as f32 - 16.0 });
+            let surface_axis_len = if is_vert { surf.height as f32 } else { surf.width as f32 };
+            let first_app_axis = (surface_axis_len - capsule_len) * 0.5 + 16.0 + 52.0;
+            needs_fast |= app.dock.update(dt, first_app_axis, 54.0);
 
             if let Ok(rt) = surf.begin() {
                 render_dock(
                     rt,
                     &app.ctx,
                     &app.dock,
+                    app.start_menu.open,
+                    app.cfg.use_24h_clock,
                     pos,
                     surf.width as f32,
                     surf.height as f32,
@@ -438,7 +502,36 @@ mod win_app {
             }
         }
 
-        // Adaptive frame pacing: 120Hz (8ms) while animating, 12Hz (80ms) while idle
+        // 3. Floating Glass Start Menu
+        needs_fast |= app.start_menu.update(dt);
+        if app.start_menu.is_visible() {
+            let (sx, sy) = match app.cfg.dock_position {
+                DockPosition::Bottom => (
+                    mon.left + (mon_w - START_SURFACE_W) / 2,
+                    mon.bottom - 82 - START_SURFACE_H,
+                ),
+                DockPosition::Left => (
+                    mon.left + 84,
+                    mon.top + (mon_h - START_SURFACE_H) / 2,
+                ),
+                DockPosition::Right => (
+                    mon.right - 84 - START_SURFACE_W,
+                    mon.top + (mon_h - START_SURFACE_H) / 2,
+                ),
+            };
+            unsafe {
+                let _ = ShowWindow(app.start_hwnd, SW_SHOWNOACTIVATE);
+            }
+            if let Ok(rt) = app.start_surface.begin() {
+                render_start_menu(rt, &app.ctx, &app.start_menu, &app.cfg, &mut app.start_hits);
+                app.start_surface.end_and_present(app.start_hwnd, sx, sy);
+            }
+        } else {
+            unsafe {
+                let _ = ShowWindow(app.start_hwnd, SW_HIDE);
+            }
+        }
+
         if needs_fast != app.fast_timer {
             app.fast_timer = needs_fast;
             unsafe {
@@ -567,12 +660,8 @@ mod win_app {
             HitAction::RemoveRemind(i) => {
                 app.reminders.remove(i);
             }
-            HitAction::ToggleDock => {
-                toggle_dock(app);
-            }
-            HitAction::ToggleReplaceTaskbar => {
-                toggle_replace_taskbar(app);
-            }
+            HitAction::ToggleDock => toggle_dock(app),
+            HitAction::ToggleReplaceTaskbar => toggle_replace_taskbar(app),
             HitAction::ToggleFullscreenHide => {
                 app.cfg.hide_in_fullscreen = !app.cfg.hide_in_fullscreen;
                 app.cfg.save();
@@ -582,7 +671,64 @@ mod win_app {
                 app.cfg.save();
             }
             HitAction::DockLaunch(i) => {
+                app.start_menu.set_open(false);
                 app.dock.launch(i);
+            }
+            HitAction::FocusWindow(hwnd_raw) => {
+                app.start_menu.set_open(false);
+                if let Some((_, anim)) = app
+                    .dock
+                    .open_windows
+                    .iter_mut()
+                    .find(|(w, _)| w.hwnd_raw == hwnd_raw)
+                {
+                    anim.trigger_bounce();
+                }
+                toggle_or_focus_window(hwnd_raw);
+            }
+            HitAction::ToggleStartMenu => {
+                let next = !app.start_menu.open;
+                app.start_menu.set_open(next);
+            }
+            HitAction::StartLaunch(idx) => {
+                if let Some(a) = app.start_menu.apps.get(idx) {
+                    launch_command(&a.target);
+                    app.anim.show_toast(format!("Launched {}", a.name), 2.0);
+                }
+                app.start_menu.set_open(false);
+            }
+            HitAction::StartPagePrev => app.start_menu.prev_page(),
+            HitAction::StartPageNext => app.start_menu.next_page(),
+            HitAction::PowerLock => {
+                app.start_menu.set_open(false);
+                run_power_action(PowerAction::Lock);
+            }
+            HitAction::PowerSleep => {
+                app.start_menu.set_open(false);
+                run_power_action(PowerAction::Sleep);
+            }
+            HitAction::PowerRestart => {
+                set_windows_taskbar_visible(true);
+                run_power_action(PowerAction::Restart);
+            }
+            HitAction::PowerShutdown => {
+                set_windows_taskbar_visible(true);
+                run_power_action(PowerAction::Shutdown);
+            }
+            HitAction::ToggleMute => {
+                toggle_volume_mute();
+                app.anim.show_toast("Toggled System Audio Mute", 1.8);
+            }
+            HitAction::ShowDesktop => {
+                app.start_menu.set_open(false);
+                show_desktop();
+            }
+            HitAction::OpenIslandSettings => {
+                app.start_menu.set_open(false);
+                app.active_tab = IslandTab::Settings;
+                app.anim.set_tab(IslandTab::Settings);
+                app.pinned_open = true;
+                app.anim.set_mode(IslandMode::Expanded);
             }
         }
     }
@@ -592,24 +738,19 @@ mod win_app {
         unsafe {
             let _ = ShowWindow(
                 app.dock_hwnd,
-                if app.cfg.dock_enabled {
-                    SW_SHOWNOACTIVATE
-                } else {
-                    SW_HIDE
-                },
+                if app.cfg.dock_enabled { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
         }
-        if !app.cfg.dock_enabled && app.cfg.replace_taskbar {
-            app.cfg.replace_taskbar = false;
-            set_windows_taskbar_visible(true);
+        if !app.cfg.dock_enabled {
+            app.start_menu.set_open(false);
+            if app.cfg.replace_taskbar {
+                app.cfg.replace_taskbar = false;
+                set_windows_taskbar_visible(true);
+            }
         }
         app.cfg.save();
         app.anim.show_toast(
-            if app.cfg.dock_enabled {
-                "Glass Dock Enabled"
-            } else {
-                "Glass Dock Hidden"
-            },
+            if app.cfg.dock_enabled { "Daily Glass Taskbar Enabled" } else { "Glass Taskbar Hidden" },
             2.2,
         );
     }
@@ -626,7 +767,7 @@ mod win_app {
         app.cfg.save();
         app.anim.show_toast(
             if app.cfg.replace_taskbar {
-                "Windows Taskbar Replaced by Glass Dock"
+                "Windows Taskbar Replaced by AeroIsland"
             } else {
                 "Windows Taskbar Restored"
             },
@@ -762,6 +903,9 @@ mod win_app {
                             }
                         } else if id == HOTKEY_DOCK {
                             toggle_dock(app);
+                        } else if id == HOTKEY_START {
+                            let next = !app.start_menu.open;
+                            app.start_menu.set_open(next);
                         }
                     }
                 });
@@ -863,6 +1007,35 @@ mod win_app {
                             app.cfg.replace_taskbar,
                             app.cfg.oled_stealth_mode,
                         );
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    extern "system" fn start_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        ensure_fast_timer(app);
+                        let hit = app
+                            .start_hits
+                            .iter()
+                            .find(|h| h.contains(x, y))
+                            .map(|h| h.action.clone());
+                        if let Some(action) = hit {
+                            handle_action(app, action);
+                        }
                     }
                 });
                 LRESULT(0)

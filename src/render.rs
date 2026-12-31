@@ -64,6 +64,18 @@ pub enum HitAction {
     ToggleClock24h,
     ToggleStartWithWindows,
     DockLaunch(usize),
+    FocusWindow(isize),
+    ToggleStartMenu,
+    StartLaunch(usize),
+    StartPagePrev,
+    StartPageNext,
+    PowerLock,
+    PowerSleep,
+    PowerRestart,
+    PowerShutdown,
+    ToggleMute,
+    ShowDesktop,
+    OpenIslandSettings,
 }
 
 impl HitRect {

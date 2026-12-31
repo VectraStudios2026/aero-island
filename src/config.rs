@@ -180,8 +180,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            dock_enabled: false,
-            replace_taskbar: false,
+            dock_enabled: true,
+            replace_taskbar: true,
             island_position: IslandPosition::TopCenter,
             dock_position: DockPosition::Bottom,
             follow_mouse_monitor: false,
@@ -191,7 +191,7 @@ impl Default for AppConfig {
             use_24h_clock: true,
             start_with_windows: false,
             glass_theme: GlassTheme::Obsidian,
-            glass_opacity: 0.88,
+            glass_opacity: 0.90,
             anim_style: AnimStyle::Snappy,
             accent_rgb: ACCENT_PRESETS[0].1,
             show_lyrics: true,
