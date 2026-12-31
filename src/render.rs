@@ -51,6 +51,18 @@ pub enum HitAction {
     ToggleReplaceTaskbar,
     ToggleFullscreenHide,
     ToggleOledStealth,
+    SettingsSubPage(usize),
+    CycleIslandPosition,
+    CycleDockPosition,
+    ToggleFollowMonitor,
+    SelectAccent(usize),
+    CycleGlassTheme,
+    OpacityDown,
+    OpacityUp,
+    CycleAnimStyle,
+    ToggleHoverExpand,
+    ToggleClock24h,
+    ToggleStartWithWindows,
     DockLaunch(usize),
 }
 
@@ -301,6 +313,7 @@ pub fn draw_glass_capsule(
     w: f32,
     h: f32,
     radius: f32,
+    base_rgb: [u8; 3],
     opacity: f32,
     accent: [u8; 3],
     hover_glow: f32,
@@ -329,8 +342,8 @@ pub fn draw_glass_capsule(
             }
         }
 
-        // 2. Deep dark frosted glass core
-        if let Some(bg) = brush(rt, rgba(14, 16, 22, opacity)) {
+        // 2. Deep frosted glass core using selected GlassTheme tint
+        if let Some(bg) = brush(rt, rgba(base_rgb[0], base_rgb[1], base_rgb[2], opacity)) {
             rt.FillRoundedRectangle(&rrect(x, y, w, h, radius), &bg);
         }
 

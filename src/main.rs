@@ -27,7 +27,7 @@ fn main() -> windows::core::Result<()> {
 #[cfg(windows)]
 mod win_app {
     use crate::anim::{IslandAnimator, IslandMode, IslandTab};
-    use crate::config::AppConfig;
+    use crate::config::{AppConfig, DockPosition, IslandPosition, ACCENT_PRESETS};
     use crate::dock::{render_dock, set_windows_taskbar_visible, DockState};
     use crate::island_ui::{render_island, ISLAND_SURFACE_H, ISLAND_SURFACE_W};
     use crate::modules::clipboard::{
@@ -42,12 +42,16 @@ mod win_app {
         CMD_TOGGLE_DOCK, CMD_TOGGLE_ISLAND, CMD_TOGGLE_STEALTH, CMD_TOGGLE_TASKBAR, WM_TRAY_ICON,
     };
     use std::cell::RefCell;
+    use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     use windows::core::w;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::System::DataExchange::AddClipboardFormatListener;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -67,20 +71,23 @@ mod win_app {
     const HOTKEY_ISLAND: i32 = 1;
     const HOTKEY_DOCK: i32 = 2;
 
-    const DOCK_SURFACE_W: i32 = 520;
-    const DOCK_SURFACE_H: i32 = 128;
+    const DOCK_LONG: i32 = 520;
+    const DOCK_SHORT: i32 = 140;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     struct AppState {
         ctx: D2DContext,
         island_hwnd: HWND,
         dock_hwnd: HWND,
         island_surface: LayeredSurface,
-        dock_surface: LayeredSurface,
+        dock_surface_h: LayeredSurface,
+        dock_surface_v: LayeredSurface,
         screen_w: i32,
         screen_h: i32,
         cfg: AppConfig,
         anim: IslandAnimator,
         active_tab: IslandTab,
+        settings_page: usize,
         dock: DockState,
         media: Arc<Mutex<MediaState>>,
         media_tx: Sender<MediaCommand>,
@@ -152,8 +159,8 @@ mod win_app {
                 None,
             )?;
 
-            let dock_x = (screen_w - DOCK_SURFACE_W) / 2;
-            let dock_y = screen_h - DOCK_SURFACE_H;
+            let dock_x = (screen_w - DOCK_LONG) / 2;
+            let dock_y = screen_h - DOCK_SHORT;
             let dock_hwnd = CreateWindowExW(
                 ex_style,
                 dock_class,
@@ -161,8 +168,8 @@ mod win_app {
                 WS_POPUP,
                 dock_x,
                 dock_y,
-                DOCK_SURFACE_W,
-                DOCK_SURFACE_H,
+                DOCK_LONG,
+                DOCK_SHORT,
                 None,
                 None,
                 hinst,
@@ -171,10 +178,13 @@ mod win_app {
 
             let ctx = D2DContext::new()?;
             let island_surface = LayeredSurface::new(&ctx, ISLAND_SURFACE_W, ISLAND_SURFACE_H)?;
-            let dock_surface = LayeredSurface::new(&ctx, DOCK_SURFACE_W, DOCK_SURFACE_H)?;
+            let dock_surface_h = LayeredSurface::new(&ctx, DOCK_LONG, DOCK_SHORT)?;
+            let dock_surface_v = LayeredSurface::new(&ctx, DOCK_SHORT, DOCK_LONG)?;
 
             let cfg = AppConfig::load();
             let mut anim = IslandAnimator::new();
+            let (stiff, damp) = cfg.anim_style.spring_params();
+            anim.apply_style(stiff, damp);
             if cfg.oled_stealth_mode {
                 anim.set_mode(IslandMode::Stealth);
             }
@@ -203,12 +213,14 @@ mod win_app {
                 island_hwnd,
                 dock_hwnd,
                 island_surface,
-                dock_surface,
+                dock_surface_h,
+                dock_surface_v,
                 screen_w,
                 screen_h,
                 cfg,
                 anim,
                 active_tab: IslandTab::Music,
+                settings_page: 0,
                 dock: DockState::new(),
                 media,
                 media_tx,
@@ -243,6 +255,43 @@ mod win_app {
         }
     }
 
+    fn active_monitor_rect(follow_mouse: bool, pt: POINT, screen_w: i32, screen_h: i32) -> RECT {
+        if follow_mouse {
+            unsafe {
+                let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                    return info.rcMonitor;
+                }
+            }
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: screen_w,
+            bottom: screen_h,
+        }
+    }
+
+    fn set_windows_startup(enable: bool) -> bool {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p.to_string_lossy().to_string(),
+            Err(_) => return false,
+        };
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let mut cmd = std::process::Command::new("reg.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if enable {
+            cmd.args(["add", key, "/v", "AeroIsland", "/t", "REG_SZ", "/d", &format!("\"{exe}\""), "/f"]);
+        } else {
+            cmd.args(["delete", key, "/v", "AeroIsland", "/f"]);
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    }
+
     fn tick_and_render(app: &mut AppState) {
         let now = Instant::now();
         let dt = now.duration_since(app.last_tick).as_secs_f32().clamp(0.001, 0.05);
@@ -267,15 +316,25 @@ mod win_app {
             app.anim.show_toast(format!("Reminder: {title}"), 6.0);
         }
 
-        // Track cursor for smooth hover expansion / collapse & dock magnification
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
 
-        let island_origin_x = (app.screen_w - ISLAND_SURFACE_W) / 2;
+        let mon = active_monitor_rect(app.cfg.follow_mouse_monitor, pt, app.screen_w, app.screen_h);
+        let mon_w = mon.right - mon.left;
+        let mon_h = mon.bottom - mon.top;
+
+        // Compute Island origin based on selected placement (TopLeft / TopCenter / TopRight)
+        let island_origin_x = match app.cfg.island_position {
+            IslandPosition::TopLeft => mon.left + 8,
+            IslandPosition::TopCenter => mon.left + (mon_w - ISLAND_SURFACE_W) / 2,
+            IslandPosition::TopRight => mon.right - ISLAND_SURFACE_W - 8,
+        };
+        let island_origin_y = mon.top;
+
         let local_ix = (pt.x - island_origin_x) as f32;
-        let local_iy = pt.y as f32;
+        let local_iy = (pt.y - island_origin_y) as f32;
 
         let pill_x = (ISLAND_SURFACE_W as f32 - app.anim.width.value) * 0.5;
         let pill_y = app.anim.y_offset.value;
@@ -284,7 +343,7 @@ mod win_app {
             && local_iy >= 0.0
             && local_iy <= pill_y + app.anim.height.value + 16.0;
 
-        if island_hovered && app.anim.mode != IslandMode::Expanded {
+        if app.cfg.hover_to_expand && island_hovered && app.anim.mode != IslandMode::Expanded {
             app.anim.set_mode(IslandMode::Expanded);
         } else if !island_hovered && !app.pinned_open && app.anim.mode == IslandMode::Expanded {
             app.anim.set_mode(if app.cfg.oled_stealth_mode {
@@ -294,12 +353,7 @@ mod win_app {
             });
         }
 
-        let media_snapshot = app
-            .media
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
-
+        let media_snapshot = app.media.lock().map(|m| m.clone()).unwrap_or_default();
         let mut needs_fast = app.anim.update(dt, media_snapshot.is_playing, island_hovered);
 
         // Render Dynamic Island
@@ -310,6 +364,7 @@ mod win_app {
                     &app.ctx,
                     &app.anim,
                     app.active_tab,
+                    app.settings_page,
                     &app.cfg,
                     &media_snapshot,
                     &app.clips,
@@ -318,45 +373,72 @@ mod win_app {
                     &mut app.island_hits,
                 );
                 app.island_surface
-                    .end_and_present(app.island_hwnd, island_origin_x, 0);
+                    .end_and_present(app.island_hwnd, island_origin_x, island_origin_y);
             }
         }
 
-        // Update & Render Glass Dock if enabled
+        // Update & Render Glass Dock (Bottom, Left, or Right)
         if app.cfg.dock_enabled {
-            let dock_origin_x = (app.screen_w - DOCK_SURFACE_W) / 2;
-            let dock_origin_y = app.screen_h - DOCK_SURFACE_H;
+            let pos = app.cfg.dock_position;
+            let (surf, dock_origin_x, dock_origin_y) = match pos {
+                DockPosition::Bottom => (
+                    &app.dock_surface_h,
+                    mon.left + (mon_w - DOCK_LONG) / 2,
+                    mon.bottom - DOCK_SHORT,
+                ),
+                DockPosition::Left => (
+                    &app.dock_surface_v,
+                    mon.left,
+                    mon.top + (mon_h - DOCK_LONG) / 2,
+                ),
+                DockPosition::Right => (
+                    &app.dock_surface_v,
+                    mon.right - DOCK_SHORT,
+                    mon.top + (mon_h - DOCK_LONG) / 2,
+                ),
+            };
+
             let local_dx = (pt.x - dock_origin_x) as f32;
             let local_dy = (pt.y - dock_origin_y) as f32;
-
             let in_dock = local_dx >= 0.0
-                && local_dx <= DOCK_SURFACE_W as f32
-                && local_dy >= 18.0
-                && local_dy <= DOCK_SURFACE_H as f32;
-            app.dock.cursor_x = if in_dock { Some(local_dx) } else { None };
+                && local_dx <= surf.width as f32
+                && local_dy >= 0.0
+                && local_dy <= surf.height as f32;
+
+            app.dock.cursor_axis = if in_dock {
+                Some(if pos.is_vertical() { local_dy } else { local_dx })
+            } else {
+                None
+            };
 
             let slot_stride = 56.0f32;
-            let capsule_w = app.dock.apps.len() as f32 * slot_stride + 36.0;
-            let start_x = (DOCK_SURFACE_W as f32 - capsule_w) * 0.5 + 18.0;
-            needs_fast |= app.dock.update(dt, start_x, slot_stride);
+            let capsule_len = app.dock.apps.len() as f32 * slot_stride + 36.0;
+            let surface_axis_len = if pos.is_vertical() {
+                surf.height as f32
+            } else {
+                surf.width as f32
+            };
+            let start_axis = (surface_axis_len - capsule_len) * 0.5 + 18.0;
+            needs_fast |= app.dock.update(dt, start_axis, slot_stride);
 
-            if let Ok(rt) = app.dock_surface.begin() {
+            if let Ok(rt) = surf.begin() {
                 render_dock(
                     rt,
                     &app.ctx,
                     &app.dock,
-                    DOCK_SURFACE_W as f32,
-                    DOCK_SURFACE_H as f32,
+                    pos,
+                    surf.width as f32,
+                    surf.height as f32,
+                    app.cfg.glass_theme.rgb(),
                     app.cfg.glass_opacity,
                     app.cfg.accent_rgb,
                     &mut app.dock_hits,
                 );
-                app.dock_surface
-                    .end_and_present(app.dock_hwnd, dock_origin_x, dock_origin_y);
+                surf.end_and_present(app.dock_hwnd, dock_origin_x, dock_origin_y);
             }
         }
 
-        // Adaptive frame pacing: 120Hz (8ms) while animating, 12Hz (80ms) while idle to keep hover snappy at ~0% CPU
+        // Adaptive frame pacing: 120Hz (8ms) while animating, 12Hz (80ms) while idle
         if needs_fast != app.fast_timer {
             app.fast_timer = needs_fast;
             unsafe {
@@ -373,6 +455,69 @@ mod win_app {
                     app.active_tab = tab;
                     app.anim.set_tab(tab);
                     app.anim.trigger_shimmer();
+                }
+            }
+            HitAction::SettingsSubPage(p) => {
+                app.settings_page = p.min(2);
+                app.anim.trigger_shimmer();
+            }
+            HitAction::CycleIslandPosition => {
+                app.cfg.island_position = app.cfg.island_position.next();
+                app.cfg.save();
+                app.anim.trigger_shimmer();
+            }
+            HitAction::CycleDockPosition => {
+                app.cfg.dock_position = app.cfg.dock_position.next();
+                app.cfg.save();
+                app.dock.shimmer_active = true;
+                app.dock.shimmer_phase = 0.0;
+            }
+            HitAction::ToggleFollowMonitor => {
+                app.cfg.follow_mouse_monitor = !app.cfg.follow_mouse_monitor;
+                app.cfg.save();
+            }
+            HitAction::SelectAccent(i) => {
+                if let Some((_name, rgb)) = ACCENT_PRESETS.get(i) {
+                    app.cfg.accent_rgb = *rgb;
+                    app.cfg.save();
+                    app.anim.trigger_shimmer();
+                    app.dock.shimmer_active = true;
+                    app.dock.shimmer_phase = 0.0;
+                }
+            }
+            HitAction::CycleGlassTheme => {
+                app.cfg.glass_theme = app.cfg.glass_theme.next();
+                app.cfg.save();
+                app.anim.trigger_shimmer();
+            }
+            HitAction::OpacityDown => {
+                app.cfg.adjust_opacity(-0.05);
+                app.cfg.save();
+            }
+            HitAction::OpacityUp => {
+                app.cfg.adjust_opacity(0.05);
+                app.cfg.save();
+            }
+            HitAction::CycleAnimStyle => {
+                app.cfg.anim_style = app.cfg.anim_style.next();
+                let (stiff, damp) = app.cfg.anim_style.spring_params();
+                app.anim.apply_style(stiff, damp);
+                app.cfg.save();
+                app.anim.trigger_shimmer();
+            }
+            HitAction::ToggleHoverExpand => {
+                app.cfg.hover_to_expand = !app.cfg.hover_to_expand;
+                app.cfg.save();
+            }
+            HitAction::ToggleClock24h => {
+                app.cfg.use_24h_clock = !app.cfg.use_24h_clock;
+                app.cfg.save();
+            }
+            HitAction::ToggleStartWithWindows => {
+                let next = !app.cfg.start_with_windows;
+                if set_windows_startup(next) {
+                    app.cfg.start_with_windows = next;
+                    app.cfg.save();
                 }
             }
             HitAction::MediaPrev => {
@@ -538,6 +683,13 @@ mod win_app {
                         } else if app.anim.mode != IslandMode::Expanded {
                             app.pinned_open = true;
                             app.anim.set_mode(IslandMode::Expanded);
+                        } else if !app.cfg.hover_to_expand {
+                            app.pinned_open = false;
+                            app.anim.set_mode(if app.cfg.oled_stealth_mode {
+                                IslandMode::Stealth
+                            } else {
+                                IslandMode::Collapsed
+                            });
                         }
                     }
                 });

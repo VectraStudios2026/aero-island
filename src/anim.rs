@@ -207,6 +207,18 @@ impl IslandAnimator {
         self.tab_pill_x.set_target(tab.index() as f32);
     }
 
+    pub fn apply_style(&mut self, stiffness: f32, damping: f32) {
+        for s in [
+            &mut self.width,
+            &mut self.height,
+            &mut self.radius,
+            &mut self.y_offset,
+        ] {
+            s.stiffness = stiffness;
+            s.damping = damping;
+        }
+    }
+
     pub fn trigger_shimmer(&mut self) {
         self.shimmer_phase = 0.0;
         self.shimmer_active = true;

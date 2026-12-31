@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use crate::anim::{IslandAnimator, IslandMode, IslandTab};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ACCENT_PRESETS};
 use crate::modules::clipboard::ClipboardHistory;
 use crate::modules::media::MediaState;
 use crate::modules::reminders::ReminderStore;
@@ -16,11 +16,13 @@ use windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget;
 pub const ISLAND_SURFACE_W: i32 = 580;
 pub const ISLAND_SURFACE_H: i32 = 310;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_island(
     rt: &ID2D1DCRenderTarget,
     ctx: &D2DContext,
     anim: &IslandAnimator,
     active_tab: IslandTab,
+    settings_page: usize,
     cfg: &AppConfig,
     media: &MediaState,
     clips: &ClipboardHistory,
@@ -44,6 +46,7 @@ pub fn render_island(
         w,
         h,
         r,
+        cfg.glass_theme.rgb(),
         cfg.glass_opacity,
         accent,
         anim.hover_glow.value,
@@ -64,23 +67,47 @@ pub fn render_island(
         if anim.toast.is_visible() && anim.mode == IslandMode::Peek {
             render_toast_banner(rt, ctx, anim, x, y, w, h, accent, compact_a);
         } else {
-            render_collapsed_pill(rt, ctx, anim, media, x, y, w, h, accent, compact_a);
+            render_collapsed_pill(rt, ctx, anim, cfg, media, x, y, w, h, accent, compact_a);
         }
     }
 
     // Expanded tabbed panel content (fades in smoothly as springs open)
     if content_a > 0.05 && h > 120.0 {
         render_expanded_body(
-            rt, ctx, anim, active_tab, cfg, media, clips, shelf, reminders, x, y, w, h, content_a,
+            rt,
+            ctx,
+            anim,
+            active_tab,
+            settings_page,
+            cfg,
+            media,
+            clips,
+            shelf,
+            reminders,
+            x,
+            y,
+            w,
+            h,
+            content_a,
             hits,
         );
     }
 }
 
+fn format_clock(use_24h: bool) -> String {
+    if use_24h {
+        Local::now().format("%H:%M").to_string()
+    } else {
+        Local::now().format("%I:%M").to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_collapsed_pill(
     rt: &ID2D1DCRenderTarget,
     ctx: &D2DContext,
     anim: &IslandAnimator,
+    cfg: &AppConfig,
     media: &MediaState,
     x: f32,
     y: f32,
@@ -89,7 +116,7 @@ fn render_collapsed_pill(
     accent: [u8; 3],
     alpha: f32,
 ) {
-    let now = Local::now().format("%H:%M").to_string();
+    let now = format_clock(cfg.use_24h_clock);
 
     // Left status pulse dot
     let pulse = 0.65 + 0.35 * (anim.pulse_time * 3.0).sin();
@@ -178,6 +205,7 @@ fn render_expanded_body(
     ctx: &D2DContext,
     anim: &IslandAnimator,
     active_tab: IslandTab,
+    settings_page: usize,
     cfg: &AppConfig,
     media: &MediaState,
     clips: &ClipboardHistory,
@@ -244,7 +272,7 @@ fn render_expanded_body(
     }
 
     // Top-right live clock
-    let clock = Local::now().format("%H:%M").to_string();
+    let clock = format_clock(cfg.use_24h_clock);
     draw_text(
         rt,
         &ctx.font_clock,
@@ -264,7 +292,7 @@ fn render_expanded_body(
         IslandTab::Clipboard => render_clipboard_tab(rt, ctx, clips, accent, body_x, body_y, body_w, body_h, alpha, hits),
         IslandTab::Shelf => render_shelf_tab(rt, ctx, shelf, accent, body_x, body_y, body_w, body_h, alpha, hits),
         IslandTab::Reminders => render_reminders_tab(rt, ctx, reminders, accent, body_x, body_y, body_w, body_h, alpha, hits),
-        IslandTab::Settings => render_settings_tab(rt, ctx, cfg, accent, body_x, body_y, body_w, body_h, alpha, hits),
+        IslandTab::Settings => render_settings_tab(rt, ctx, cfg, settings_page, accent, body_x, body_y, body_w, body_h, alpha, hits),
     }
 }
 
@@ -676,6 +704,7 @@ fn render_settings_tab(
     rt: &ID2D1DCRenderTarget,
     ctx: &D2DContext,
     cfg: &AppConfig,
+    settings_page: usize,
     accent: [u8; 3],
     x: f32,
     y: f32,
@@ -684,65 +713,298 @@ fn render_settings_tab(
     alpha: f32,
     hits: &mut Vec<HitRect>,
 ) {
-    let rows = [
-        ("Glass Dock (bottom)", cfg.dock_enabled, HitAction::ToggleDock),
-        (
-            "Replace Windows Taskbar (auto-restores on exit)",
-            cfg.replace_taskbar,
-            HitAction::ToggleReplaceTaskbar,
-        ),
-        (
-            "Hide Island in Fullscreen Apps / Games",
-            cfg.hide_in_fullscreen,
-            HitAction::ToggleFullscreenHide,
-        ),
-        (
-            "OLED Stealth Line when Idle",
-            cfg.oled_stealth_mode,
-            HitAction::ToggleOledStealth,
-        ),
-    ];
-
-    let row_h = 38.0f32;
-    let gap = 7.0f32;
-    for (i, (label, on, action)) in rows.into_iter().enumerate() {
-        let ry = y + i as f32 * (row_h + gap);
-        let r = rect_f(x, ry, w, row_h);
-        hits.push(HitRect { rect: r, action });
-
-        if let Some(bg) = brush(rt, rgba(255, 255, 255, 0.06 * alpha)) {
+    // Sub-page pill bar: Layout | Appearance | Behavior
+    let sub_tabs = ["Layout", "Appearance", "Behavior"];
+    let sub_h = 26.0f32;
+    let sub_w = (w - 12.0) / 3.0;
+    for (i, label) in sub_tabs.iter().enumerate() {
+        let sx = x + i as f32 * (sub_w + 6.0);
+        let r = rect_f(sx, y, sub_w, sub_h);
+        hits.push(HitRect {
+            rect: r,
+            action: HitAction::SettingsSubPage(i),
+        });
+        let active = settings_page == i;
+        let fill = if active {
+            rgba(accent[0], accent[1], accent[2], 0.28 * alpha)
+        } else {
+            rgba(255, 255, 255, 0.06 * alpha)
+        };
+        if let Some(b) = brush(rt, fill) {
             unsafe {
-                rt.FillRoundedRectangle(&rrect(x, ry, w, row_h, 12.0), &bg);
+                rt.FillRoundedRectangle(&rrect(sx, y, sub_w, sub_h, 11.0), &b);
             }
         }
         draw_text(
             rt,
-            &ctx.font_body,
+            &ctx.font_badge,
             label,
-            rect_f(x + 14.0, ry, w - 82.0, row_h),
-            rgba(242, 246, 255, 0.95 * alpha),
+            r,
+            if active {
+                rgba(255, 255, 255, 0.98 * alpha)
+            } else {
+                rgba(182, 194, 216, 0.8 * alpha)
+            },
         );
+    }
 
-        // Animated-style toggle pill
-        let sw_w = 44.0f32;
-        let sw_h = 22.0f32;
-        let sw_x = x + w - sw_w - 12.0;
-        let sw_y = ry + (row_h - sw_h) * 0.5;
-        let track_color = if on {
-            rgba(accent[0], accent[1], accent[2], 0.85 * alpha)
-        } else {
-            rgba(255, 255, 255, 0.16 * alpha)
-        };
-        if let Some(tb) = brush(rt, track_color) {
-            unsafe {
-                rt.FillRoundedRectangle(&rrect(sw_x, sw_y, sw_w, sw_h, 11.0), &tb);
+    let content_y = y + sub_h + 10.0;
+    let row_h = 34.0f32;
+    let gap = 7.0f32;
+
+    match settings_page {
+        // --- Page 0: Layout & Placement ---
+        0 => {
+            draw_cycle_row(
+                rt, ctx, "Island Location", cfg.island_position.label(),
+                x, content_y, w, row_h, accent, alpha, HitAction::CycleIslandPosition, hits,
+            );
+            draw_cycle_row(
+                rt, ctx, "Glass Dock Edge", cfg.dock_position.label(),
+                x, content_y + (row_h + gap), w, row_h, accent, alpha, HitAction::CycleDockPosition, hits,
+            );
+            draw_toggle_row(
+                rt, ctx, "Follow Mouse Across Monitors", cfg.follow_mouse_monitor,
+                x, content_y + 2.0 * (row_h + gap), w, row_h, accent, alpha, HitAction::ToggleFollowMonitor, hits,
+            );
+            // Bottom compact dual toggles: Glass Dock | Replace Taskbar
+            let half_w = (w - 8.0) * 0.5;
+            let ry3 = content_y + 3.0 * (row_h + gap);
+            draw_toggle_row(
+                rt, ctx, "Glass Dock", cfg.dock_enabled,
+                x, ry3, half_w, row_h, accent, alpha, HitAction::ToggleDock, hits,
+            );
+            draw_toggle_row(
+                rt, ctx, "Hide Taskbar", cfg.replace_taskbar,
+                x + half_w + 8.0, ry3, half_w, row_h, accent, alpha, HitAction::ToggleReplaceTaskbar, hits,
+            );
+        }
+        // --- Page 1: Appearance (Color, Theme, Opacity) ---
+        1 => {
+            // Row 0: Accent Color Swatches
+            if let Some(bg) = brush(rt, rgba(255, 255, 255, 0.06 * alpha)) {
+                unsafe {
+                    rt.FillRoundedRectangle(&rrect(x, content_y, w, 44.0, 12.0), &bg);
+                }
+            }
+            draw_text(
+                rt,
+                &ctx.font_body,
+                "Accent Color",
+                rect_f(x + 14.0, content_y, 120.0, 44.0),
+                rgba(242, 246, 255, 0.95 * alpha),
+            );
+            let sw_size = 24.0f32;
+            let sw_gap = 12.0f32;
+            let total_sw = ACCENT_PRESETS.len() as f32 * (sw_size + sw_gap) - sw_gap;
+            let start_sx = x + w - total_sw - 14.0;
+            for (i, (_name, rgb)) in ACCENT_PRESETS.iter().enumerate() {
+                let sx = start_sx + i as f32 * (sw_size + sw_gap);
+                let sy = content_y + (44.0 - sw_size) * 0.5;
+                hits.push(HitRect {
+                    rect: rect_f(sx - 3.0, sy - 3.0, sw_size + 6.0, sw_size + 6.0),
+                    action: HitAction::SelectAccent(i),
+                });
+                let selected = cfg.accent_rgb == *rgb;
+                if let Some(b) = brush(rt, rgba(rgb[0], rgb[1], rgb[2], 0.95 * alpha)) {
+                    unsafe {
+                        rt.FillRoundedRectangle(&rrect(sx, sy, sw_size, sw_size, sw_size * 0.5), &b);
+                    }
+                }
+                if selected {
+                    if let Some(ring) = brush(rt, rgba(255, 255, 255, 0.95 * alpha)) {
+                        unsafe {
+                            rt.DrawRoundedRectangle(
+                                &rrect(sx - 2.5, sy - 2.5, sw_size + 5.0, sw_size + 5.0, (sw_size + 5.0) * 0.5),
+                                &ring,
+                                1.8,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Row 1: Glass Theme tint preset
+            let ry1 = content_y + 52.0;
+            draw_cycle_row(
+                rt, ctx, "Glass Tint Theme", cfg.glass_theme.label(),
+                x, ry1, w, row_h + 4.0, accent, alpha, HitAction::CycleGlassTheme, hits,
+            );
+
+            // Row 2: Live Glass Opacity Stepper Bar
+            let ry2 = ry1 + row_h + 12.0;
+            let op_h = 44.0f32;
+            if let Some(bg) = brush(rt, rgba(255, 255, 255, 0.06 * alpha)) {
+                unsafe {
+                    rt.FillRoundedRectangle(&rrect(x, ry2, w, op_h, 12.0), &bg);
+                }
+            }
+            let pct = (cfg.glass_opacity * 100.0).round() as i32;
+            draw_text(
+                rt,
+                &ctx.font_body,
+                &format!("Glass Opacity  {pct}%"),
+                rect_f(x + 14.0, ry2, 165.0, op_h),
+                rgba(242, 246, 255, 0.95 * alpha),
+            );
+            let minus_r = rect_f(x + 188.0, ry2 + 8.0, 32.0, 28.0);
+            let plus_r = rect_f(x + w - 44.0, ry2 + 8.0, 32.0, 28.0);
+            hits.push(HitRect { rect: minus_r, action: HitAction::OpacityDown });
+            hits.push(HitRect { rect: plus_r, action: HitAction::OpacityUp });
+            for (r, sym) in [(minus_r, "-"), (plus_r, "+")] {
+                if let Some(b) = brush(rt, rgba(255, 255, 255, 0.12 * alpha)) {
+                    unsafe {
+                        rt.FillRoundedRectangle(&rrect(r.left, r.top, 32.0, 28.0, 9.0), &b);
+                    }
+                }
+                draw_text(rt, &ctx.font_clock, sym, r, rgba(248, 250, 255, 0.96 * alpha));
+            }
+            // Visual progress bar between - and +
+            let bar_x = minus_r.right + 10.0;
+            let bar_w = (plus_r.left - 10.0) - bar_x;
+            let bar_y = ry2 + op_h * 0.5 - 4.0;
+            if let Some(tr) = brush(rt, rgba(255, 255, 255, 0.12 * alpha)) {
+                unsafe {
+                    rt.FillRoundedRectangle(&rrect(bar_x, bar_y, bar_w, 8.0, 4.0), &tr);
+                }
+            }
+            let frac = ((cfg.glass_opacity - 0.45) / 0.55).clamp(0.05, 1.0);
+            if let Some(fl) = brush(rt, rgba(accent[0], accent[1], accent[2], 0.90 * alpha)) {
+                unsafe {
+                    rt.FillRoundedRectangle(&rrect(bar_x, bar_y, bar_w * frac, 8.0, 4.0), &fl);
+                }
             }
         }
-        let knob_x = if on { sw_x + sw_w - 19.0 } else { sw_x + 3.0 };
-        if let Some(kb) = brush(rt, rgba(255, 255, 255, 0.98 * alpha)) {
-            unsafe {
-                rt.FillRoundedRectangle(&rrect(knob_x, sw_y + 3.0, 16.0, 16.0, 8.0), &kb);
-            }
+        // --- Page 2: Behavior & Animations ---
+        _ => {
+            draw_cycle_row(
+                rt, ctx, "Spring Animation Feel", cfg.anim_style.label(),
+                x, content_y, w, row_h, accent, alpha, HitAction::CycleAnimStyle, hits,
+            );
+            draw_toggle_row(
+                rt, ctx, "Expand Automatically on Hover", cfg.hover_to_expand,
+                x, content_y + (row_h + gap), w, row_h, accent, alpha, HitAction::ToggleHoverExpand, hits,
+            );
+            let half_w = (w - 8.0) * 0.5;
+            let ry2 = content_y + 2.0 * (row_h + gap);
+            draw_toggle_row(
+                rt, ctx, "24-Hour Clock", cfg.use_24h_clock,
+                x, ry2, half_w, row_h, accent, alpha, HitAction::ToggleClock24h, hits,
+            );
+            draw_toggle_row(
+                rt, ctx, "OLED Stealth", cfg.oled_stealth_mode,
+                x + half_w + 8.0, ry2, half_w, row_h, accent, alpha, HitAction::ToggleOledStealth, hits,
+            );
+            let ry3 = content_y + 3.0 * (row_h + gap);
+            draw_toggle_row(
+                rt, ctx, "Fullscreen Hide", cfg.hide_in_fullscreen,
+                x, ry3, half_w, row_h, accent, alpha, HitAction::ToggleFullscreenHide, hits,
+            );
+            draw_toggle_row(
+                rt, ctx, "Run on Startup", cfg.start_with_windows,
+                x + half_w + 8.0, ry3, half_w, row_h, accent, alpha, HitAction::ToggleStartWithWindows, hits,
+            );
         }
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cycle_row(
+    rt: &ID2D1DCRenderTarget,
+    ctx: &D2DContext,
+    label: &str,
+    value: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    accent: [u8; 3],
+    alpha: f32,
+    action: HitAction,
+    hits: &mut Vec<HitRect>,
+) {
+    let r = rect_f(x, y, w, h);
+    hits.push(HitRect { rect: r, action });
+    if let Some(bg) = brush(rt, rgba(255, 255, 255, 0.06 * alpha)) {
+        unsafe {
+            rt.FillRoundedRectangle(&rrect(x, y, w, h, 11.0), &bg);
+        }
+    }
+    draw_text(
+        rt,
+        &ctx.font_body,
+        label,
+        rect_f(x + 14.0, y, w - 130.0, h),
+        rgba(242, 246, 255, 0.95 * alpha),
+    );
+    let pill_w = 104.0f32;
+    let pill_h = h - 10.0;
+    let px = x + w - pill_w - 10.0;
+    let py = y + 5.0;
+    if let Some(pb) = brush(rt, rgba(accent[0], accent[1], accent[2], 0.25 * alpha)) {
+        unsafe {
+            rt.FillRoundedRectangle(&rrect(px, py, pill_w, pill_h, 9.0), &pb);
+        }
+    }
+    draw_text(
+        rt,
+        &ctx.font_badge,
+        value,
+        rect_f(px, py, pill_w, pill_h),
+        rgba(246, 250, 255, 0.98 * alpha),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toggle_row(
+    rt: &ID2D1DCRenderTarget,
+    ctx: &D2DContext,
+    label: &str,
+    on: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    accent: [u8; 3],
+    alpha: f32,
+    action: HitAction,
+    hits: &mut Vec<HitRect>,
+) {
+    let r = rect_f(x, y, w, h);
+    hits.push(HitRect { rect: r, action });
+    if let Some(bg) = brush(rt, rgba(255, 255, 255, 0.06 * alpha)) {
+        unsafe {
+            rt.FillRoundedRectangle(&rrect(x, y, w, h, 11.0), &bg);
+        }
+    }
+    draw_text(
+        rt,
+        &ctx.font_body,
+        label,
+        rect_f(x + 12.0, y, w - 66.0, h),
+        rgba(242, 246, 255, 0.95 * alpha),
+    );
+
+    let sw_w = 40.0f32;
+    let sw_h = 20.0f32;
+    let sw_x = x + w - sw_w - 10.0;
+    let sw_y = y + (h - sw_h) * 0.5;
+    let track_color = if on {
+        rgba(accent[0], accent[1], accent[2], 0.85 * alpha)
+    } else {
+        rgba(255, 255, 255, 0.16 * alpha)
+    };
+    if let Some(tb) = brush(rt, track_color) {
+        unsafe {
+            rt.FillRoundedRectangle(&rrect(sw_x, sw_y, sw_w, sw_h, 10.0), &tb);
+        }
+    }
+    let knob_x = if on { sw_x + sw_w - 17.0 } else { sw_x + 3.0 };
+    if let Some(kb) = brush(rt, rgba(255, 255, 255, 0.98 * alpha)) {
+        unsafe {
+            rt.FillRoundedRectangle(&rrect(knob_x, sw_y + 3.0, 14.0, 14.0, 7.0), &kb);
+        }
+    }
+}
+
